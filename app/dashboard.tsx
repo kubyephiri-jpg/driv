@@ -349,6 +349,8 @@ export default function Dashboard() {
       }
     }, () => undefined);
   }, [trackedOrderId]);
+  const cancelledPlayer = useAudioPlayer(require('../assets/sounds/cancelled.mp3'));
+  useEffect(() => { if (clientCancelled) void playAlertSound(cancelledPlayer as any).catch(() => undefined); }, [clientCancelled]);
   const [callChoice, setCallChoice] = useState<{ phone: string; orderId: string; target: 'store' | undefined; who?: string } | null>(null);
   useZoneTones({
     orderId: activeTrip?.orderId ?? activeOrder?.orderId ?? effectiveRideId,
@@ -530,7 +532,7 @@ export default function Dashboard() {
   // Panel animation for draggable bottom sheet (panel slides behind nav bar)
   // Collapsed: panel slides down so only scheduled card is visible above nav (85px)
   // Expanded: shows all content including toggle
-  const PANEL_TOTAL_HEIGHT = 430; // Total panel height
+  const PANEL_TOTAL_HEIGHT = 395; // Total panel height
   const NAV_HEIGHT = 85;
   // When collapsed, panel should hide behind nav, only showing scheduled card (~100px visible)
   // The panel sits ABOVE the nav bar, so it only needs to slide down by (height - the part we keep visible).
@@ -1570,7 +1572,7 @@ if (activeTab === 'settings') {
             </View>
           </Animated.View>
           {['accepted', 'arrived', 'started', 'in_progress'].includes(tripStatus || '') && (
-            <TouchableOpacity onPress={() => { setCancelPick(null); setCancelOpen(true); }} style={{ marginHorizontal: 16, marginTop: 8, paddingVertical: 10, borderRadius: 14, borderWidth: 1.5, borderColor: '#f0b4b4', alignItems: 'center' }}>
+            <TouchableOpacity onPress={() => { setCancelPick(null); setCancelOpen(true); }} style={{ marginHorizontal: 16, marginTop: 6, paddingVertical: 8, borderRadius: 14, borderWidth: 1.5, borderColor: '#f0b4b4', alignItems: 'center' }}>
               <Text style={{ color: '#c62828', fontWeight: '700' }}>Cancel trip</Text>
             </TouchableOpacity>
           )}
@@ -1756,7 +1758,7 @@ height: 56,
     bottom: 85, // Position above nav bar
     left: 0,
     right: 0,
-    height: 430, // Must match PANEL_TOTAL_HEIGHT: handle + card + stats + the slide toggle all fit
+    height: 395, // Must match PANEL_TOTAL_HEIGHT: handle + card + stats + the slide toggle all fit
     backgroundColor: '#F5F5F5',
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,

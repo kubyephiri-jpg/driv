@@ -185,6 +185,11 @@ export function TripRequestProvider({ children }: { children: ReactNode }) {
           try { requestPlayer.loop = true; } catch {} void playAlertSound(requestPlayer).catch(() => undefined);
         }
 
+        // The tone is only for a request that has not been answered yet: stop it as soon as the request is accepted, rejected, expired or cancelled.
+        if (activeRequest.status !== 'incoming_request') {
+          stopAlertSound(requestPlayer);
+        }
+
         // Handle terminal statuses - hide after brief delay
         if (['completed', 'rejected', 'expired', 'cancelled'].includes(activeRequest.status)) {
           setTimeout(() => {
