@@ -5,7 +5,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { arrayRemove, arrayUnion, doc, updateDoc } from 'firebase/firestore';
 import { auth, firestore } from '@/config/firebase';
 import { useCall } from '@/context/CallContext';
-import { disposeNativeCalls, initNativeCalls, isNative } from '@/utils/nativeCalls';
+import { disposeNativeCalls, initNativeCalls, isNative, setSignedInUid } from '@/utils/nativeCalls';
 
 type NativeSession = { uid: string; tokens: Set<string> };
 
@@ -42,6 +42,7 @@ export default function NativeCallsBoot() {
       }
 
       if (!user || !mounted) {
+        await setSignedInUid('');
         await disposeNativeCalls();
         return;
       }
@@ -50,6 +51,7 @@ export default function NativeCallsBoot() {
       await disposeNativeCalls();
       const session: NativeSession = { uid: user.uid, tokens: new Set() };
       activeSession = session;
+      await setSignedInUid(user.uid);
 
       await initNativeCalls({
         saveToken: async (token) => {

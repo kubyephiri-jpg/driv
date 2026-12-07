@@ -304,6 +304,51 @@ export default function Dashboard() {
   // a local route only lives until the order's own route changes
   const shownPolyline = localRoute && localRoute.base === (activePolyline ?? null) ? localRoute.poly : activePolyline;
   const { callState, formattedTime, startCall } = useCall();
+  // ---- driver cancels the trip / client cancelled popup ----
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelPick, setCancelPick] = useState<string | null>(null);
+  const [clientCancelled, setClientCancelled] = useState<string | null>(null);
+  const trackedOrderIdRef = useRef<string | null>(null);
+  const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
+  const DRIVER_CANCEL_REASONS: [string, string][] = [
+    ['VEHICLE_PROBLEM', 'Vehicle problem'], ['EMERGENCY', 'Emergency'], ['CLIENT_NO_SHOW', 'Customer did not show up'],
+    ['CLIENT_ASKED', 'Customer asked me to cancel'], ['WRONG_ADDRESS', 'Wrong pickup address'], ['UNSAFE', 'I do not feel safe'],
+    ['TOO_FAR', 'Pickup is too far'], ['OTHER', 'Other'],
+  ];
+  const submitDriverCancel = async () => {
+    const id = activeTrip?.orderId ?? activeOrder?.orderId ?? effectiveRideId;
+    if (!id || !cancelPick || cancelBusy) return;
+    setCancelBusy(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      const r = await fetch(`${API_BASE}/driver/cancel-trip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ orderId: id, reasonCode: cancelPick }),
+      });
+      if (r.ok) { setCancelOpen(false); setCancelPick(null); }
+      else { const j = await r.json().catch(() => null); console.log('[cancel] refused', j && j.error); }
+    } catch (e) { console.log('[cancel] failed', e); }
+    finally { setCancelBusy(false); }
+  };
+  // remember the order we are working on, and keep watching it after it leaves our list so we can tell the driver if the client cancels
+  useEffect(() => {
+    const id = activeTrip?.orderId ?? activeOrder?.orderId ?? null;
+    if (id) { trackedOrderIdRef.current = id; setTrackedOrderId(id); }
+  }, [activeTrip?.orderId, activeOrder?.orderId]);
+  useEffect(() => {
+    if (!trackedOrderId) return;
+    return onSnapshot(doc(firestore, 'orders', trackedOrderId), (snap) => {
+      const d: any = snap.exists() ? snap.data() : null;
+      if (d && d.status === 'cancelled' && d.cancelledBy === 'client' && d.driverId === auth.currentUser?.uid) {
+        setClientCancelled(String(d.cancellationReason || 'The customer cancelled the trip.'));
+        setTrackedOrderId(null);
+      } else if (d && ['completed', 'cancelled', 'delivered', 'rated'].includes(d.status)) {
+        setTrackedOrderId(null);
+      }
+    }, () => undefined);
+  }, [trackedOrderId]);
   const [callChoice, setCallChoice] = useState<{ phone: string; orderId: string; target: 'store' | undefined; who?: string } | null>(null);
   useZoneTones({
     orderId: activeTrip?.orderId ?? activeOrder?.orderId ?? effectiveRideId,
@@ -485,7 +530,7 @@ export default function Dashboard() {
   // Panel animation for draggable bottom sheet (panel slides behind nav bar)
   // Collapsed: panel slides down so only scheduled card is visible above nav (85px)
   // Expanded: shows all content including toggle
-  const PANEL_TOTAL_HEIGHT = 380; // Total panel height
+  const PANEL_TOTAL_HEIGHT = 430; // Total panel height
   const NAV_HEIGHT = 85;
   // When collapsed, panel should hide behind nav, only showing scheduled card (~100px visible)
   // The panel sits ABOVE the nav bar, so it only needs to slide down by (height - the part we keep visible).
@@ -956,64 +1001,38 @@ export default function Dashboard() {
       }
     }
 
-    // Start the live location watcher right away, in parallel with the one-shot fix below.
-    void startTracking();
-
-    let coords: any = await Promise.race([
-      getLocation(),
-      new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
-    ]);
-
-    // Fallback: a fresh GPS fix can be slow or time out. On native, fall back to
-    // the last-known position so the vehicle marker appears immediately.
-    if (!coords && Platform.OS !== 'web') {
-      try {
-        const Location = await import('expo-location');
-        const lastKnown = await Location.getLastKnownPositionAsync({});
-        if (lastKnown) {
-          coords = lastKnown.coords;
-          console.log('[v0] goOnline: using last-known position as fallback');
-        } else {
-          console.log('[v0] goOnline: no last-known position available');
-        }
-      } catch (err) {
-        console.log('[v0] goOnline: getLastKnownPositionAsync failed:', err);
-      }
-    }
-
-    if (coords) {
-      const { latitude, longitude } = coords;
-      setVehiclePosition({ lat: latitude, lng: longitude, heading: (coords as any).heading || 0 });
-      // Update driver_locations/{uid} with GeoFire format
-      const geoObject = createGeoFireObject(latitude, longitude);
-      await set(ref(database, `driver_locations/${uid}`), {
-        l: geoObject.l,
-        g: geoObject.g,
-        t: Date.now(),
-        sessionId: sessionIdRef.current,
-      });
-
-      console.log('[v0] Driver went online, location set to driver_locations:', { lat: latitude, lng: longitude, g: geoObject.g });
-    }
-
-    // SET drivers_online/{uid} - NEW REALTIME STATE SYSTEM
-    await set(ref(database, `drivers_online/${uid}`), {
-      isOnline: true,
-      isBusy: false,
-      lastUpdated: Date.now(),
-      sessionId: sessionIdRef.current,
-      ...(vehicleIconRef.current ? { vehicleIcon: vehicleIconRef.current } : {}),
-    });
-
-    setIsOnline(true);
-    onlineRef.current = true;
-    try {
-      await startTracking();
-    } catch (error) {
-      // Location problems must not flip the driver back offline while the database says online.
+    // Start the live location watcher right away (it keeps refining the position).
+    void startTracking().catch((error) => {
       console.log('[v0] startTracking failed after going online:', error);
       setLocationPermissionDenied(true);
-    }
+    });
+    setIsOnline(true);
+    onlineRef.current = true;
+
+    // One fresh GPS fix to replace the stored position. When we already registered a position above this
+    // runs in the background, so going online is instant; otherwise wait only a short time for the first fix.
+    const refine = async () => {
+      let coords: any = await Promise.race([
+        getLocation(),
+        new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+      ]);
+      if (!coords && Platform.OS !== 'web') {
+        try {
+          const Location = await import('expo-location');
+          const lastKnown = await Location.getLastKnownPositionAsync({});
+          if (lastKnown) coords = lastKnown.coords;
+        } catch (err) { console.log('[v0] goOnline: getLastKnownPositionAsync failed:', err); }
+      }
+      if (coords && onlineRef.current) {
+        const { latitude, longitude } = coords;
+        setVehiclePosition({ lat: latitude, lng: longitude, heading: (coords as any).heading || 0 });
+        try { await writeLocationNow(uid, latitude, longitude); } catch (e) { console.log('[v0] location write failed:', e); }
+      }
+    };
+    const haveKnown = !!(vehiclePosition || getLocationSnapshot());
+    if (haveKnown) void refine().catch(() => undefined);
+    else await Promise.race([refine().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]);
+
     return true;
   };
 
@@ -1205,7 +1224,11 @@ export default function Dashboard() {
 
   // Dashboard entry animations - panel slides up to reveal toggle
   useEffect(() => {
-    if (!isLoading) {
+    if (!isLoading && activeTab === 'home') {
+      // start hidden below the screen every time the dashboard is shown, so it always slides up smoothly
+      panelSlideAnim.setValue(300);
+      panelY.setValue(PANEL_COLLAPSED_OFFSET);
+      savedPanelY.current = PANEL_COLLAPSED_OFFSET;
       // Animate panel sliding up from bottom
       Animated.spring(panelSlideAnim, {
         toValue: 0,
@@ -1242,7 +1265,7 @@ export default function Dashboard() {
         });
       }, 600);
     }
-  }, [isLoading]);
+  }, [isLoading, activeTab]);
 
   if (isLoading) {
     return (
@@ -1394,6 +1417,41 @@ if (activeTab === 'settings') {
         );
       })()}
 
+      {clientCancelled && (
+        <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 1000, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 24 }}>
+          <View style={{ backgroundColor: '#fff', borderRadius: 24, padding: 22 }}>
+            <Text style={{ fontSize: 18, fontWeight: '700', color: '#18201b' }}>Trip cancelled</Text>
+            <Text style={{ color: '#5b6560', marginTop: 8 }}>{clientCancelled}</Text>
+            <TouchableOpacity style={{ marginTop: 18, padding: 14, borderRadius: 14, backgroundColor: '#006400', alignItems: 'center' }} onPress={() => setClientCancelled(null)}>
+              <Text style={{ color: '#fff', fontWeight: '700' }}>OK</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+      {cancelOpen && (
+        <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 999, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' }}>
+          <TouchableOpacity style={{ flex: 1 }} onPress={() => setCancelOpen(false)} />
+          <View style={{ backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, paddingBottom: 28 }}>
+            <Text style={{ fontSize: 18, fontWeight: '700', color: '#18201b', marginBottom: 10 }}>Why do you want to cancel?</Text>
+            {DRIVER_CANCEL_REASONS.map(([code, label]) => (
+              <TouchableOpacity key={code} onPress={() => setCancelPick(code)} style={{ paddingVertical: 12, flexDirection: 'row', alignItems: 'center' }}>
+                <View style={{ width: 20, height: 20, borderRadius: 10, borderWidth: 2, borderColor: cancelPick === code ? '#006400' : '#bbb', marginRight: 12, alignItems: 'center', justifyContent: 'center' }}>
+                  {cancelPick === code && <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: '#006400' }} />}
+                </View>
+                <Text style={{ fontSize: 15, color: '#18201b' }}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+            <TouchableOpacity
+              disabled={!cancelPick || cancelBusy}
+              onPress={submitDriverCancel}
+              style={{ marginTop: 12, padding: 14, borderRadius: 14, alignItems: 'center', backgroundColor: cancelPick ? '#c62828' : '#ccc' }}
+            >
+              <Text style={{ color: '#fff', fontWeight: '700' }}>{cancelBusy ? 'Cancelling…' : 'Done'}</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
       {callChoice && (
         <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 999, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' }}>
           <TouchableOpacity style={{ flex: 1 }} onPress={() => setCallChoice(null)} />
@@ -1511,6 +1569,11 @@ if (activeTab === 'settings') {
               </GestureDetector>
             </View>
           </Animated.View>
+          {['accepted', 'arrived', 'started', 'in_progress'].includes(tripStatus || '') && (
+            <TouchableOpacity onPress={() => { setCancelPick(null); setCancelOpen(true); }} style={{ marginHorizontal: 16, marginTop: 8, paddingVertical: 10, borderRadius: 14, borderWidth: 1.5, borderColor: '#f0b4b4', alignItems: 'center' }}>
+              <Text style={{ color: '#c62828', fontWeight: '700' }}>Cancel trip</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </Animated.View>
 
@@ -1693,7 +1756,7 @@ height: 56,
     bottom: 85, // Position above nav bar
     left: 0,
     right: 0,
-    height: 380, // Must match PANEL_TOTAL_HEIGHT: handle + card + stats + the slide toggle all fit
+    height: 430, // Must match PANEL_TOTAL_HEIGHT: handle + card + stats + the slide toggle all fit
     backgroundColor: '#F5F5F5',
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,

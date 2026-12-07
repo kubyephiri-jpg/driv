@@ -182,7 +182,7 @@ export function TripRequestProvider({ children }: { children: ReactNode }) {
           lastRequestSoundIdRef.current !== activeRequest.orderId
         ) {
           lastRequestSoundIdRef.current = activeRequest.orderId;
-          void playAlertSound(requestPlayer).catch(() => undefined);
+          try { requestPlayer.loop = true; } catch {} void playAlertSound(requestPlayer).catch(() => undefined);
         }
 
         // Handle terminal statuses - hide after brief delay
